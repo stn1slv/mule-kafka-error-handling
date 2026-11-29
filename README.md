@@ -306,13 +306,15 @@ What it does not cover: original coordinates identify a record, not a business e
 
 ### Where the duplicate windows are
 
-These answers come from the Kafka connector 4.11.0 documentation and its code (`MessageListenerSource`, `ConsumerConnection`, `DefaultMuleConsumer`). They were not yet measured against a broker. The commands to measure them are below.
+These answers were measured on 2026-11-29 against a local broker started with `docker compose up` (Kafka 4.1.1), with Mule 4.9.9 and Kafka connector 4.11.0. The app ran in the MUnit embedded runtime with its real flow sources (listener, scheduler, mock target), and nothing was mocked. Offsets were read with `kafka-consumer-groups.sh --describe` every 5 seconds. They match the connector code (`MessageListenerSource`, `ConsumerConnection`, `DefaultMuleConsumer`).
 
-1. **`main-flow` (message listener, `ackMode: AUTO`)**: The offset is committed only when the flow finishes successfully. An error handled by `on-error-continue` counts as success. If the flow fails after the publish to `retry-topic`, the offset is not committed and the connector seeks back to the record, so the same record is delivered again on the next poll, without a restart. The duplicate window is the time between the publish and the commit.
-2. **`retry-topic-processing-flow` (`kafka:consume`, `ackMode: AUTO`)**: Each record is committed when its `foreach` iteration finishes successfully. The commit happens neither per consume call nor at the end of the scheduler run. The duplicate window is the time between the publish in an iteration and the end of that iteration.
-3. **Skip path (`MESSAGE-SHOULD-BE-SKIPPED`)**: Records processed earlier in the same run are already committed. The skipped record is not committed. The connector seeks back to it, so it is read again in the next run. It is neither lost nor processed twice. The run still ends with an error in the log, which is expected.
+1. **`main-flow` (message listener, `ackMode: AUTO`)**: The offset is committed only when the flow finishes successfully. An error handled by `on-error-continue` counts as success. With `test.fail-after-publish` on, the flow failed right after the publish to `retry-topic`. The offset was not committed, and the same record was delivered again 268 ms later, without a restart. The connector seeks back to the failed record. The duplicate window is the time between the publish and the commit.
+2. **`retry-topic-processing-flow` (`kafka:consume`, `ackMode: AUTO`)**: Records are not committed at the end of the scheduler run. In a run that processed two records and then failed on the skip rule, both records were committed (`CURRENT-OFFSET` 2) although the run ended with an error. The connector code commits each record when its `foreach` iteration finishes. The duplicate window is the time between the publish in an iteration and the end of that iteration.
+3. **Skip path (`MESSAGE-SHOULD-BE-SKIPPED`)**: The skipped record is not committed. The connector seeks back to it, and it was read again in the next run. In the measured run, each event got exactly one call per attempt (1 main call and 3 retries), so nothing was lost or processed twice. The run still ends with an error in the log, which is expected.
 
-To measure them, run a few messages and check the committed offsets during and after a scheduler run:
+One more limit: the consumers use the connector default `autoOffsetReset: LATEST`. A consumer group without a committed offset starts at the end of the topic, so records written before the group first joins are not read. This matters only on the first start of a new group, for example when `retry-topic` already holds records but `consumer-group-2` has never committed an offset.
+
+To check the offsets yourself, send a few messages and run these commands during and after a scheduler run:
 
 ```bash
 docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group consumer-group-1

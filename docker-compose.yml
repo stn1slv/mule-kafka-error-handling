@@ -2,7 +2,7 @@
 # Usage: docker compose up -d
 services:
   kafka:
-    image: apache/kafka:4.0.0
+    image: apache/kafka:4.1.1
     container_name: kafka
     ports:
       - "9092:9092" # matches kafka.bootstrap-servers in application.yaml
@@ -25,7 +25,7 @@ services:
       retries: 20
 
   kafka-init:
-    image: apache/kafka:4.0.0
+    image: apache/kafka:4.1.1
     depends_on:
       kafka:
         condition: service_healthy
