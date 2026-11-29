@@ -24,13 +24,24 @@ kafka:
   reconnect-attempts: "3"
   ack-mode: "AUTO"
 
-# HTTP Configuration
+# HTTP Configuration (processing target)
+# By default the app calls its own local mock target (src/main/mule/mock-target.xml).
 http:
-  host: "16e07b41f8ca41d49ebcdc7218078454.api.mockbin.io" # Returns HTTP 503 (retryable)
-  #host: "13a0214f061642c18a364de82143230e.api.mockbin.io" # Returns HTTP 400 (non-retryable)
-  port: "443"
-  path: "/"
-  protocol: "HTTPS"
+  host: "127.0.0.1"
+  port: "8081"
+  path: "/target"
+  protocol: "HTTP"
+
+# Local mock target (demo only). It records one effect per Idempotency-Key.
+mock-target:
+  # Loopback only: the mock has no authentication and DELETE /effects clears its state
+  host: "127.0.0.1"
+  port: "8081"
+  # Status returned for messages whose address.country equals processing.error-country:
+  # "503" = retryable, "400" = non-retryable, "200" = always succeed
+  error-status: "503"
+  # Number of calls per Idempotency-Key that fail before the target succeeds. "-1" = always fail.
+  failures-per-key: "-1"
 
 # Retry Configuration
 retry:
@@ -44,3 +55,9 @@ retry:
 processing:
   batch-size: "1000"
   error-country: "XYZ"
+
+# Test-only switches. Keep them "false" outside tests.
+test:
+  # When "true", main-flow raises an error right after the publish to retry-topic,
+  # once per X-Event-Id, so the main-topic offset is not committed and the record is redelivered.
+  fail-after-publish: "false"

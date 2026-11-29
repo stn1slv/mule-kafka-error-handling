@@ -1,0 +1,357 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+	xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+	<!-- retry-topic-processing-flow with a mocked kafka:consume. The batch size is 1, so each run
+		consumes exactly one record. Header values are Binary, as the connector delivers them. -->
+	<munit:config name="retry-flow-test-suite.xml">
+		<munit:parameterizations>
+			<munit:parameterization name="one-record-per-run">
+				<munit:parameters>
+					<munit:parameter propertyName="processing.batch-size" value="1" />
+					<munit:parameter propertyName="test.fail-after-publish" value="false" />
+					<munit:parameter propertyName="retry.max-attempts" value="3" />
+				</munit:parameters>
+			</munit:parameterization>
+		</munit:parameterizations>
+	</munit:config>
+
+	<munit:test name="retryable-error-is-republished-with-copied-identity">
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:consume">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="e60b63fc-ac11-476a-86eb-9785aad32be2" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+					<munit-tools:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 5, key: 'k1', creationTimestamp: now() - |PT1H|, headers: {'X-Event-Id': 'main-topic-0-42' as Binary, 'X-Original-Topic': 'main-topic' as Binary, 'X-Original-Partition': '0' as Binary, 'X-Original-Offset': '42' as Binary, 'X-Retry-Count': '1' as Binary}}]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="http:request">
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:SERVICE_UNAVAILABLE" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:spy processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:before-call>
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Event-Id']"
+						is="#[MunitTools::equalTo('main-topic-0-42')]" />
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Original-Offset']"
+						is="#[MunitTools::equalTo('42')]" />
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Retry-Count']"
+						is="#[MunitTools::equalTo('2')]" />
+				</munit-tools:before-call>
+			</munit-tools:spy>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="retry-topic-processing-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:verify-call processor="kafka:publish" times="1">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:assert-that expression="#[vars.failedCount]" is="#[MunitTools::equalTo(1)]" />
+			<munit-tools:assert-that expression="#[vars.dlqCount]" is="#[MunitTools::equalTo(0)]" />
+			<munit-tools:verify-call processor="logger" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="534d8236-fc8b-42d5-a9c7-ba6c3f1f8095" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="non-retryable-error-is-counted-as-dlq">
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:consume">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="e60b63fc-ac11-476a-86eb-9785aad32be2" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+					<munit-tools:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 5, key: 'k1', creationTimestamp: now() - |PT1H|, headers: {'X-Event-Id': 'main-topic-0-42' as Binary, 'X-Original-Topic': 'main-topic' as Binary, 'X-Original-Partition': '0' as Binary, 'X-Original-Offset': '42' as Binary, 'X-Retry-Count': '1' as Binary}}]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="http:request">
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:BAD_REQUEST" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="retry-topic-processing-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="1">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:assert-that expression="#[vars.failedCount]" is="#[MunitTools::equalTo(0)]" />
+			<munit-tools:assert-that expression="#[vars.dlqCount]" is="#[MunitTools::equalTo(1)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="max-attempts-is-counted-as-dlq">
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:consume">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="e60b63fc-ac11-476a-86eb-9785aad32be2" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+					<munit-tools:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 5, key: 'k1', creationTimestamp: now() - |PT1H|, headers: {'X-Event-Id': 'main-topic-0-42' as Binary, 'X-Original-Topic': 'main-topic' as Binary, 'X-Original-Partition': '0' as Binary, 'X-Original-Offset': '42' as Binary, 'X-Retry-Count': '3' as Binary}}]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="http:request">
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:SERVICE_UNAVAILABLE" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:spy processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:before-call>
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Event-Id']"
+						is="#[MunitTools::equalTo('main-topic-0-42')]" />
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Failure-Reason']"
+						is="#[MunitTools::equalTo('MAX_RETRIES_EXCEEDED')]" />
+				</munit-tools:before-call>
+			</munit-tools:spy>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="retry-topic-processing-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="1">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:assert-that expression="#[vars.failedCount]" is="#[MunitTools::equalTo(0)]" />
+			<munit-tools:assert-that expression="#[vars.dlqCount]" is="#[MunitTools::equalTo(1)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="missing-event-id-logs-warning-and-falls-back-to-retry-coordinates">
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:consume">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="e60b63fc-ac11-476a-86eb-9785aad32be2" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+					<munit-tools:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 5, key: 'k1', creationTimestamp: now() - |PT1H|, headers: {'X-Retry-Count': '1' as Binary}}]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="http:request">
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:SERVICE_UNAVAILABLE" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:spy processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:before-call>
+					<munit-tools:assert-that expression="#[vars.publishHeaders.'X-Event-Id']"
+						is="#[MunitTools::equalTo('retry-topic-0-5')]" />
+				</munit-tools:before-call>
+			</munit-tools:spy>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="retry-topic-processing-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:verify-call processor="logger" times="1">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="534d8236-fc8b-42d5-a9c7-ba6c3f1f8095" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="1">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="record-created-after-run-start-is-skipped" expectedErrorType="ERROR-HANDLING:MESSAGE-SHOULD-BE-SKIPPED">
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:consume">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="e60b63fc-ac11-476a-86eb-9785aad32be2" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+					<munit-tools:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 5, key: 'k1', creationTimestamp: now() + |PT1H|, headers: {'X-Event-Id': 'main-topic-0-42' as Binary, 'X-Original-Topic': 'main-topic' as Binary, 'X-Original-Partition': '0' as Binary, 'X-Original-Offset': '42' as Binary, 'X-Retry-Count': '1' as Binary}}]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="retry-topic-processing-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:verify-call processor="http:request" times="0" />
+		</munit:validation>
+	</munit:test>
+</mule>

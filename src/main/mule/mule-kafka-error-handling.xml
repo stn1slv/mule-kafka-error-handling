@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
 	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
 	xmlns:kafka="http://www.mulesoft.org/schema/mule/kafka"
 	xmlns="http://www.mulesoft.org/schema/mule/core"
@@ -9,7 +10,8 @@
 	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
 http://www.mulesoft.org/schema/mule/kafka http://www.mulesoft.org/schema/mule/kafka/current/mule-kafka.xsd
 http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
-http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
 
 	<configuration-properties
 		doc:name="Configuration properties"
@@ -80,6 +82,10 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 			<reconnect count="${kafka.reconnect-attempts}" />
 		</kafka:message-listener>
 		<try doc:name="Try" doc:id="d67a8443-68a3-49fc-b1d3-f448f2784d56">
+			<!-- Derive X-Event-Id once, before the first attempt, so every attempt uses the same value.
+				It is inside the try, so a failure here goes to the DLQ instead of blocking the partition. -->
+			<flow-ref doc:name="Capture record context"
+				doc:id="08b1cb0d-5b92-4b5d-a893-a76c1b0e2349" name="capture-record-context" />
 			<flow-ref doc:name="Invoke processing-logic"
 				doc:id="2e0bdcdc-921f-4c7e-b14b-0ff89fa9c9a6"
 				name="processing-logic" />
@@ -94,43 +100,121 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 					<flow-ref doc:name="Handle retry logic"
 						doc:id="ea5f38ea-32a6-4cae-a76b-2f6292acb2f1"
 						name="retry-logic-flow" />
+					<!-- Test-only: simulate a lost offset commit after the publish (off by default) -->
+					<flow-ref doc:name="Test: fail after publish"
+						doc:id="1c01544d-268e-4e48-b995-d3db29fc462c" name="test-fail-after-publish" />
 				</on-error-continue>
 			</error-handler>
 		</try>
 	</flow>
 
+	<!-- Captures the event identity and the original headers of the consumed record.
+		Each identity header is copied unchanged when the record already has it
+		(upstream X-Event-Id, or any record from retry-topic). Otherwise it is derived
+		from the coordinates of this record. Never use a random value here: a redelivered
+		record must get the same X-Event-Id. -->
+	<sub-flow name="capture-record-context"
+		doc:id="9354dc7e-32cb-49c8-b0c9-980fa4d7e4ce">
+		<ee:transform doc:name="Capture event identity and headers"
+			doc:id="77238694-fd0e-4cdd-bba2-3bc7ecb74fd9">
+			<ee:message>
+			</ee:message>
+			<ee:variables>
+				<ee:set-variable variableName="recordHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+attributes.headers default {}]]></ee:set-variable>
+				<ee:set-variable variableName="eventIdentity"><![CDATA[%dw 2.0
+output application/java
+var headers = attributes.headers default {}
+fun header(name: String) =
+    if (headers[name] == null or isBlank(headers[name] as String)) null
+    else headers[name] as String
+---
+{
+    "X-Event-Id": header("X-Event-Id")
+        default "$(attributes.topic)-$(attributes.partition)-$(attributes.offset)",
+    "X-Original-Topic": header("X-Original-Topic") default attributes.topic,
+    "X-Original-Partition": header("X-Original-Partition") default (attributes.partition as String),
+    "X-Original-Offset": header("X-Original-Offset") default (attributes.offset as String)
+}]]></ee:set-variable>
+			</ee:variables>
+		</ee:transform>
+		<logger level="INFO" doc:name="Event identity"
+			doc:id="3d74f913-2151-41f0-8dad-0696391f476d"
+			message="Event #[vars.eventIdentity.'X-Event-Id'] (original #[vars.eventIdentity.'X-Original-Topic']-#[vars.eventIdentity.'X-Original-Partition']-#[vars.eventIdentity.'X-Original-Offset']) read from #[attributes.topic]-#[attributes.partition]-#[attributes.offset]" />
+	</sub-flow>
+
+	<!-- Test-only switch (test.fail-after-publish). When it is on, main-flow fails right after
+		the publish to retry-topic, so the main-topic offset is not committed and the record is
+		redelivered. It fires only once per X-Event-Id, otherwise the record would loop forever. -->
+	<os:object-store name="Test_Fail_After_Publish_Store"
+		doc:name="Object store" doc:id="098ca2d7-b155-4e18-9a4e-38022086a588"
+		persistent="true" />
+	<sub-flow name="test-fail-after-publish"
+		doc:id="c2ba95b0-54db-47d9-bfdf-2596e94fd6e9">
+		<choice doc:name="Switch on and record sent to retry-topic?"
+			doc:id="5d4a1cac-b1f2-4fd2-af84-7155863b7752">
+			<when
+				expression="#[p('test.fail-after-publish') == 'true' and vars.failureReason == 'RETRYABLE_ERROR']">
+				<os:contains doc:name="Already failed for this event?"
+					doc:id="7741a31b-97fb-4f31-bde7-0342b864de1a"
+					objectStore="Test_Fail_After_Publish_Store"
+					key="#[vars.eventIdentity.'X-Event-Id']" target="alreadyFailed" />
+				<choice doc:name="First time for this event?"
+					doc:id="cee925ca-5b79-4d84-8adf-e6279ee70d10">
+					<when expression="#[not vars.alreadyFailed]">
+						<os:store doc:name="Remember event"
+							doc:id="802c61bb-721b-4871-afa8-9dd48220f086"
+							objectStore="Test_Fail_After_Publish_Store"
+							key="#[vars.eventIdentity.'X-Event-Id']">
+							<os:value><![CDATA[#[now() as String]]]></os:value>
+						</os:store>
+						<logger level="WARN" doc:name="Simulated commit failure"
+							doc:id="e30f2ba5-a079-4310-890f-eb4b48ac5c21"
+							message="TEST: failing main-flow after publish to retry-topic for event #[vars.eventIdentity.'X-Event-Id']. The record will be redelivered." />
+						<raise-error doc:name="Fail after publish"
+							doc:id="196dd709-7545-444f-8948-ba6143acaf8b"
+							type="ERROR-HANDLING:TEST-FAIL-AFTER-PUBLISH"
+							description="Test switch test.fail-after-publish is on" />
+					</when>
+				</choice>
+			</when>
+		</choice>
+	</sub-flow>
+
 	<sub-flow name="processing-logic"
 		doc:id="481b92ef-4791-46a9-938f-ca2cd750a86a">
 
+		<!-- The parsed body goes into a variable, so the payload stays the original record bytes.
+			A retry or DLQ publish then sends the same bytes with the same Content-Type header. -->
 		<ee:transform doc:name="Parse payload"
 			doc:id="b4a0605e-1848-4d47-bf28-ab196496ed34">
 			<ee:message>
-				<ee:set-payload><![CDATA[%dw 2.0
-output application/json
----
-read(payload, (attributes.headers.'Content-Type' default "application/json"))]]></ee:set-payload>
 			</ee:message>
+			<ee:variables>
+				<ee:set-variable variableName="targetBody"><![CDATA[%dw 2.0
+output application/json
+// Kafka header values are bytes, so the media type is read as a String
+var contentType = attributes.headers.'Content-Type'
+---
+read(payload, if (contentType == null) "application/json" else contentType as String)]]></ee:set-variable>
+			</ee:variables>
 		</ee:transform>
 
-		<choice doc:name="Choice"
-			doc:id="2d993ed2-edac-48c4-a86b-cbe527ba7c5f">
-			<when
-				expression='#[payload.address.country == p("processing.error-country")]'>
-				<logger level="INFO" doc:name="FAILED CASE"
-					doc:id="7d38488f-d6aa-4be6-bd64-83032f83fb61"
-					message="Error message: #[payload]" />
-				<http:request method="POST"
-					doc:name="Getting HTTP Error"
-					doc:id="b1b86b4e-dba1-45e2-a51f-6fedcfc32072"
-					config-ref="HTTP_Request" path="${http.path}" />
-			</when>
-			<!-- Add more test cases for different error types -->
-			<otherwise>
-				<logger level="INFO" doc:name="SUCCESSFUL CASE"
-					doc:id="05b01570-3eb1-43a1-99f3-a8f15973df31"
-					message="Processing message: #[payload]" />
-			</otherwise>
-		</choice>
+		<logger level="INFO" doc:name="Calling target"
+			doc:id="9ee9222e-82a4-473e-ad78-f6b3b20b7758"
+			message="Calling target for event #[vars.eventIdentity.'X-Event-Id']: #[vars.targetBody]" />
+		<!-- The event ID is the idempotency key: the target applies one effect per key -->
+		<http:request method="POST"
+			doc:name="Call target"
+			doc:id="b1b86b4e-dba1-45e2-a51f-6fedcfc32072"
+			config-ref="HTTP_Request" path="${http.path}">
+			<http:body><![CDATA[#[vars.targetBody]]]></http:body>
+			<http:headers><![CDATA[#[{
+	"Idempotency-Key": vars.eventIdentity.'X-Event-Id'
+}]]]></http:headers>
+		</http:request>
 	</sub-flow>
 
 	<sub-flow name="retry-logic-flow"
@@ -158,14 +242,52 @@ output application/java
 			</ee:variables>
 		</ee:transform>
 
+		<!-- One decision, used for routing, headers, counters and the test switch -->
+		<set-variable doc:name="Decide failure reason"
+			doc:id="9c8e3008-bd5f-4d4f-acfc-e595baa95432" variableName="failureReason"
+			value="#[if (vars.isNonRetryable) 'NON_RETRYABLE_ERROR' else if (vars.newRetryCount &lt;= (p('retry.max-attempts') as Number)) 'RETRYABLE_ERROR' else 'MAX_RETRIES_EXCEEDED']" />
+
 		<logger level="INFO" doc:name="Retry info"
 			doc:id="7f6d60e5-4670-44eb-95bd-c6e66cb83788"
-			message="Processing retry #[vars.newRetryCount] for message. Error Type: #[vars.fullErrorType], IsNonRetryable: #[vars.isNonRetryable]" />
+			message="Processing retry #[vars.newRetryCount] for event #[vars.eventIdentity.'X-Event-Id']. Error Type: #[vars.fullErrorType], Failure reason: #[vars.failureReason]" />
 
-		<!-- Check if error is non-retryable -->
-		<choice doc:name="Check Error Type"
+		<!-- Original headers first, then the event identity, then the X-* error headers.
+			Later maps win, so X-* values are always overwritten with the current ones. -->
+		<ee:transform doc:name="Build publish headers"
+			doc:id="95f45898-9c43-47dd-87a5-893d92755080">
+			<ee:message>
+			</ee:message>
+			<ee:variables>
+				<ee:set-variable variableName="publishHeaders"><![CDATA[%dw 2.0
+output application/java
+import mergeWith from dw::core::Objects
+import toString from dw::util::Coercions
+import substring from dw::core::Strings
+import try from dw::Runtime
+// The error body can be null or a media type without a reader (for example text/html)
+var errorBody = do {
+    var written = try(() -> write(error.errorMessage.payload, "application/json"))
+    ---
+    if (written.success) toString(written.result) else "<unreadable error body>"
+}
+---
+(vars.recordHeaders default {})
+    mergeWith vars.eventIdentity
+    mergeWith {
+        "X-Retry-Count": toString(vars.newRetryCount),
+        "X-Original-Error": substring((error.description default "") ++ "\n" ++ errorBody, 0, 300),
+        "X-Error-Type": error.errorType.identifier,
+        "X-Error-Namespace": error.errorType.namespace,
+        "X-Full-Error-Type": vars.fullErrorType,
+        "X-Failure-Reason": vars.failureReason,
+        "X-Timestamp": now() as String
+    }]]></ee:set-variable>
+			</ee:variables>
+		</ee:transform>
+
+		<choice doc:name="Route by failure reason"
 			doc:id="03ffde36-7d74-434f-90ac-485f55d2bd00">
-			<when expression="#[vars.isNonRetryable == true]">
+			<when expression="#[vars.failureReason == 'NON_RETRYABLE_ERROR']">
 				<!-- Send directly to DLQ for non-retryable errors -->
 				<logger level="WARN"
 					doc:name="Non-retryable error - sending to DLQ"
@@ -177,77 +299,33 @@ output application/java
 					doc:id="9acd781e-478a-412d-9577-fb3eb008eb49"
 					config-ref="Apache_Kafka_Producer"
 					topic="${kafka.producer.dlq-topic}" key="#[attributes.key]">
-					<kafka:headers><![CDATA[#[%dw 2.0
-import toString from dw::util::Coercions
-import substring from dw::core::Strings
----
-{
-    "X-Retry-Count": toString(vars.newRetryCount),
-    "X-Original-Error": substring(toString(error.description ++ "\n" ++ write(error.errorMessage.payload, "application/json")), 0, 300),
-    "X-Error-Type": error.errorType.identifier,
-    "X-Error-Namespace": error.errorType.namespace,
-    "X-Full-Error-Type": vars.fullErrorType,
-    "X-Failure-Reason": "NON_RETRYABLE_ERROR",
-    "X-Timestamp": now() as String
-}]]]></kafka:headers>
+					<kafka:headers><![CDATA[#[vars.publishHeaders]]]></kafka:headers>
+				</kafka:publish>
+			</when>
+			<when expression="#[vars.failureReason == 'RETRYABLE_ERROR']">
+				<logger level="INFO" doc:name="Sending to retry topic"
+					doc:id="0115c908-b412-43b4-99f6-4d338125ba60"
+					message="Sending message to retry-topic (attempt #[vars.newRetryCount]) for retryable error: #[vars.fullErrorType]" />
+
+				<kafka:publish doc:name="Publish to retry-topic"
+					doc:id="58851448-593f-49ba-91b5-14d744fd4af4"
+					config-ref="Apache_Kafka_Producer"
+					topic="${kafka.producer.retry-topic}" key="#[attributes.key]">
+					<kafka:headers><![CDATA[#[vars.publishHeaders]]]></kafka:headers>
 				</kafka:publish>
 			</when>
 			<otherwise>
-				<!-- Original retry logic for retryable errors -->
-				<choice doc:name="Check retry limit"
-					doc:id="733e6a16-6e7a-407b-aedf-31530401bfbf">
-					<when
-						expression="#[vars.newRetryCount &lt;= p('retry.max-attempts')]">
-						<!-- Send to retry topic -->
-						<logger level="INFO" doc:name="Sending to retry topic"
-							doc:id="0115c908-b412-43b4-99f6-4d338125ba60"
-							message="Sending message to retry-topic (attempt #[vars.newRetryCount]) for retryable error: #[vars.fullErrorType]" />
+				<!-- Send to DLQ topic after max retries -->
+				<logger level="WARN" doc:name="Sending to DLQ"
+					doc:id="4695c109-216f-4595-a9d5-ad65f7506d1d"
+					message="Max retries exceeded for retryable error (#[vars.fullErrorType]). Sending message to DLQ topic" />
 
-						<kafka:publish doc:name="Publish to retry-topic"
-							doc:id="58851448-593f-49ba-91b5-14d744fd4af4"
-							config-ref="Apache_Kafka_Producer"
-							topic="${kafka.producer.retry-topic}" key="#[attributes.key]">
-							<kafka:headers><![CDATA[#[%dw 2.0
-import toString from dw::util::Coercions
-import substring from dw::core::Strings
----
-{
-    "X-Retry-Count": toString(vars.newRetryCount),
-    "X-Original-Error": substring(toString(error.description ++ "\n" ++ write(error.errorMessage.payload, "application/json")), 0, 300),
-    "X-Error-Type": error.errorType.identifier,
-    "X-Error-Namespace": error.errorType.namespace,
-    "X-Full-Error-Type": vars.fullErrorType,
-    "X-Failure-Reason": "RETRYABLE_ERROR",
-    "X-Timestamp": now() as String
-}]]]></kafka:headers>
-						</kafka:publish>
-					</when>
-					<otherwise>
-						<!-- Send to DLQ topic after max retries -->
-						<logger level="WARN" doc:name="Sending to DLQ"
-							doc:id="4695c109-216f-4595-a9d5-ad65f7506d1d"
-							message="Max retries exceeded for retryable error (#[vars.fullErrorType]). Sending message to DLQ topic" />
-
-						<kafka:publish doc:name="Publish to DLQ"
-							doc:id="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6"
-							config-ref="Apache_Kafka_Producer"
-							topic="${kafka.producer.dlq-topic}" key="#[attributes.key]">
-							<kafka:headers><![CDATA[#[%dw 2.0
-import toString from dw::util::Coercions
-import substring from dw::core::Strings
----
-{
-    "X-Retry-Count": toString(vars.newRetryCount),
-    "X-Original-Error": substring(toString(error.description ++ "\n" ++ write(error.errorMessage.payload, "application/json")), 0, 300),
-    "X-Error-Type": error.errorType.identifier,
-    "X-Error-Namespace": error.errorType.namespace,
-    "X-Full-Error-Type": vars.fullErrorType,
-    "X-Failure-Reason": "MAX_RETRIES_EXCEEDED",
-    "X-Timestamp": now() as String
-}]]]></kafka:headers>
-						</kafka:publish>
-					</otherwise>
-				</choice>
+				<kafka:publish doc:name="Publish to DLQ"
+					doc:id="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6"
+					config-ref="Apache_Kafka_Producer"
+					topic="${kafka.producer.dlq-topic}" key="#[attributes.key]">
+					<kafka:headers><![CDATA[#[vars.publishHeaders]]]></kafka:headers>
+				</kafka:publish>
 			</otherwise>
 		</choice>
 	</sub-flow>
@@ -330,6 +408,17 @@ now()]]></ee:set-variable>
 						</choice>
 						<try doc:name="Try processing message"
 							doc:id="9cd77495-f775-4831-86f0-1e557c2a83e7">
+							<!-- Identity headers come from the consumed record; they are copied, not recomputed -->
+							<flow-ref doc:name="Capture record context"
+								doc:id="0384bbfd-a644-4cd7-8ba0-d862a4d03723" name="capture-record-context" />
+							<choice doc:name="Event ID header missing?"
+								doc:id="3c036d35-7e5c-4b16-a5b0-1b3fde93c38d">
+								<when expression="#[vars.recordHeaders.'X-Event-Id' == null]">
+									<logger level="WARN" doc:name="Missing X-Event-Id"
+										doc:id="534d8236-fc8b-42d5-a9c7-ba6c3f1f8095"
+										message="Retry record without X-Event-Id (written before this header existed?). Using retry-topic coordinates #[vars.eventIdentity.'X-Event-Id'] as event ID." />
+								</when>
+							</choice>
 							<flow-ref doc:name="Invoke processing-logic"
 								doc:id="148086bd-bc44-40fd-adf1-47075dc6717c"
 								name="processing-logic" />
@@ -356,21 +445,16 @@ now()]]></ee:set-variable>
 										name="retry-logic-flow" />
 
 									<!-- Check what happened and increment appropriate counter -->
-									<set-variable
-										value="#[attributes.headers.'X-Retry-Count' default '0']"
-										doc:name="Get retry count for tracking"
-										variableName="retryCountForTracking" />
-
 									<choice doc:name="Track retry vs DLQ"
 										doc:id="59433a33-3274-4c48-98f2-ff8722f2db78">
 										<when
-											expression="#[(vars.retryCountForTracking as Number) + 1 > p('retry.max-attempts')]">
-											<set-variable value="#[vars.dlqCount + 1]"
-												doc:name="Increment DLQ count" variableName="dlqCount" />
-										</when>
-										<otherwise>
+											expression="#[vars.failureReason == 'RETRYABLE_ERROR']">
 											<set-variable value="#[vars.failedCount + 1]"
 												doc:name="Increment failed count" variableName="failedCount" />
+										</when>
+										<otherwise>
+											<set-variable value="#[vars.dlqCount + 1]"
+												doc:name="Increment DLQ count" variableName="dlqCount" />
 										</otherwise>
 									</choice>
 								</on-error-continue>
@@ -474,6 +558,6 @@ output application/java
 
 		<logger level="DEBUG" doc:name="Error Classification Debug"
 			doc:id="ecfb6f89-5ed8-4b42-9eaa-78b5663401d1"
-			message="Error classification - Type: #[vars.fullErrorType], IsNonRetryable: #[vars.isNonRetryable], IsRetryable: #[vars.isRetryable], RetryableErrors: #[vars.retryableErrors], NonRetryableErrors: #[vars.nonRetryableErrors]" />
+			message="Error classification - Type: #[vars.fullErrorType], IsNonRetryable: #[vars.isNonRetryable], IsRetryable: #[vars.isRetryable], RetryableErrors: #[vars.retryableErrors]" />
 	</sub-flow>
 </mule>

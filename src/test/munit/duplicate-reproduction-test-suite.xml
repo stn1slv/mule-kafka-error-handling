@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+	xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+	<!-- Duplicate reproduction at unit level, with the real local mock target (HTTP).
+		Kafka publishes are mocked, so this does NOT prove that the connector redelivers the record:
+		the redelivery is simulated by running main-flow twice with the same coordinates.
+		It proves that every attempt sends the same Idempotency-Key and that the target ends with
+		one effect for the event. Two cases, with exact publish and call counts:
+		- failures-per-key 1: one retry record plus one successful reprocessing of the original
+		- failures-per-key 2: two retry records for the same event -->
+	<munit:config name="duplicate-reproduction-test-suite.xml">
+		<munit:parameterizations>
+			<munit:parameterization name="retry-record-plus-reprocessing">
+				<munit:parameters>
+					<munit:parameter propertyName="test.fail-after-publish" value="true" />
+					<munit:parameter propertyName="mock-target.error-status" value="503" />
+					<munit:parameter propertyName="mock-target.failures-per-key" value="1" />
+					<munit:parameter propertyName="expected.retry-publishes" value="1" />
+					<munit:parameter propertyName="expected.calls" value="3" />
+				</munit:parameters>
+			</munit:parameterization>
+			<munit:parameterization name="two-retry-records">
+				<munit:parameters>
+					<munit:parameter propertyName="test.fail-after-publish" value="true" />
+					<munit:parameter propertyName="mock-target.error-status" value="503" />
+					<munit:parameter propertyName="mock-target.failures-per-key" value="2" />
+					<munit:parameter propertyName="expected.retry-publishes" value="2" />
+					<munit:parameter propertyName="expected.calls" value="4" />
+				</munit:parameters>
+			</munit:parameterization>
+		</munit:parameterizations>
+	</munit:config>
+
+	<munit:before-test name="reset-mock-target">
+		<flow-ref name="mock-target-reset-flow" />
+	</munit:before-test>
+
+	<munit:test name="one-effect-per-original-event">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="mock-target-flow" />
+		</munit:enable-flow-sources>
+		<munit:behavior>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+			<munit-tools:mock-when processor="kafka:publish">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:payload value="#[null]" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<!-- 1st delivery: target fails (503), record goes to retry-topic, then the test switch fails the flow -->
+			<munit:set-event>
+				<munit:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+				<munit:attributes value="#[{topic: 'main-topic', partition: 0, offset: 7, key: 'k1', headers: {}}]" />
+			</munit:set-event>
+			<try>
+				<flow-ref name="main-flow" />
+				<set-variable variableName="firstRunError" value="NONE" />
+				<error-handler>
+					<on-error-continue type="ERROR-HANDLING:TEST-FAIL-AFTER-PUBLISH">
+						<set-variable variableName="firstRunError" value="TEST-FAIL-AFTER-PUBLISH" />
+					</on-error-continue>
+				</error-handler>
+			</try>
+			<!-- Checked here, because the next set-event replaces the variables -->
+			<munit-tools:assert-that expression="#[vars.firstRunError]"
+				is="#[MunitTools::equalTo('TEST-FAIL-AFTER-PUBLISH')]" />
+			<!-- 2nd delivery of the same record (redelivery): the switch does not fire again -->
+			<munit:set-event>
+				<munit:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+				<munit:attributes value="#[{topic: 'main-topic', partition: 0, offset: 7, key: 'k1', headers: {}}]" />
+			</munit:set-event>
+			<flow-ref name="main-flow" />
+			<!-- Each retry record published for the event is processed once by the retry flow -->
+			<munit:set-event>
+				<munit:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+				<munit:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 0, key: 'k1', headers: {'X-Event-Id': 'main-topic-0-7', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '0', 'X-Original-Offset': '7', 'X-Retry-Count': '1'}}]" />
+			</munit:set-event>
+			<flow-ref name="capture-record-context" />
+			<flow-ref name="processing-logic" />
+			<choice>
+				<when expression="#[p('expected.retry-publishes') == '2']">
+					<munit:set-event>
+						<munit:payload value='#[write({name: "Test", address: {country: "XYZ"}}, "application/json") as Binary]' />
+						<munit:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 0, key: 'k1', headers: {'X-Event-Id': 'main-topic-0-7', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '0', 'X-Original-Offset': '7', 'X-Retry-Count': '1'}}]" />
+					</munit:set-event>
+					<flow-ref name="capture-record-context" />
+					<flow-ref name="processing-logic" />
+				</when>
+			</choice>
+			<!-- Fresh attributes, so the report does not read the HTTP response attributes -->
+			<munit:set-event>
+				<munit:payload value="#[null]" />
+				<munit:attributes value="#[{queryParams: {}}]" />
+			</munit:set-event>
+			<flow-ref name="mock-target-effects-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that expression="#[payload.totalEffects]"
+				is="#[MunitTools::equalTo(1)]" />
+			<munit-tools:assert-that expression="#[payload.keys.idempotencyKey]"
+				is="#[MunitTools::equalTo(['main-topic-0-7'])]" />
+			<munit-tools:assert-that expression="#[payload.keys[0].calls]"
+				is="#[MunitTools::equalTo(p('expected.calls') as Number)]" />
+			<munit-tools:verify-call processor="kafka:publish" times="${expected.retry-publishes}">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="58851448-593f-49ba-91b5-14d744fd4af4" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="9acd781e-478a-412d-9577-fb3eb008eb49" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+			<munit-tools:verify-call processor="kafka:publish" times="0">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:id" whereValue="c2b8cfad-9289-44cc-b4e1-c10caf89b5f6" />
+				</munit-tools:with-attributes>
+			</munit-tools:verify-call>
+		</munit:validation>
+	</munit:test>
+</mule>

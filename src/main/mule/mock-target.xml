@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<!-- Local mock of the processing target (demo only).
+	POST /target      applies one effect per Idempotency-Key. Messages whose address.country
+	                  equals processing.error-country get mock-target.error-status for the first
+	                  mock-target.failures-per-key calls of each key (-1 = always). A key that
+	                  already has an effect always gets 200 without a new effect.
+	GET /effects      returns the total number of effects and the calls and effects per key
+	                  (optional query parameter: key).
+	DELETE /effects   clears the mock stores and the test switch store, to start a test run.
+	The listener binds to mock-target.host (127.0.0.1 by default), because it has no authentication. -->
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+	<http:listener-config name="Mock_Target_Listener"
+		doc:name="HTTP Listener config" doc:id="155e6c61-bce2-4748-b3a7-d680b1ec0b96">
+		<http:listener-connection host="${mock-target.host}"
+			port="${mock-target.port}" />
+	</http:listener-config>
+
+	<!-- One entry per Idempotency-Key that produced an effect -->
+	<os:object-store name="Mock_Target_Effects_Store"
+		doc:name="Object store" doc:id="8a0978fe-8498-45a2-a48e-0f5197b27c1f" persistent="true" />
+	<!-- Number of calls per Idempotency-Key -->
+	<os:object-store name="Mock_Target_Calls_Store"
+		doc:name="Object store" doc:id="b80d8258-ae33-464c-9c3d-368033922fd8" persistent="true" />
+	<!-- One entry per call number ("<key>#<n>"). Storing it with failIfPresent gives each call
+		a unique number, also when two calls for the same key arrive at the same time. -->
+	<os:object-store name="Mock_Target_Call_Claims_Store"
+		doc:name="Object store" doc:id="4ec28bd7-bfb7-4a58-9cbc-ab73b6b7a82a" persistent="true" />
+
+	<flow name="mock-target-flow" doc:id="5c88a018-bc43-4271-a023-b9ab29c0c7ac">
+		<http:listener doc:name="POST /target" doc:id="b554ed3b-13a8-4e1b-894e-8787772214c0"
+			config-ref="Mock_Target_Listener" path="/target"
+			allowedMethods="POST">
+			<http:response statusCode="#[vars.httpStatus default 200]" />
+		</http:listener>
+		<set-variable doc:name="Idempotency key" doc:id="c0f7c4cb-9652-49d4-a5de-5ff2276aac6e"
+			variableName="idempotencyKey"
+			value="#[attributes.headers.'idempotency-key']" />
+		<choice doc:name="Key present?" doc:id="4f27c4c6-83c4-41e7-9c2d-efa566211eee">
+			<when expression="#[isEmpty(vars.idempotencyKey)]">
+				<set-variable doc:name="400" doc:id="2250abd3-f929-42c5-af6e-eb6aeaef5438"
+					variableName="httpStatus" value="#[400]" />
+				<set-payload doc:name="Missing key" doc:id="d561f84b-cca3-4a73-afe5-7d23fa600ffa"
+					value='#[output application/json --- { error: "Idempotency-Key header is required" }]' />
+			</when>
+			<otherwise>
+				<!-- Claim the next call number. If another call took it first, read the count again and retry. -->
+				<until-successful doc:name="Claim call number" doc:id="5681e633-3c15-4fc8-b7b8-437dc4959d99"
+					maxRetries="50" millisBetweenRetries="20">
+					<os:retrieve doc:name="Calls so far" doc:id="35d1f59d-739d-4826-9702-5be842fc05a0"
+						objectStore="Mock_Target_Calls_Store"
+						key="#[vars.idempotencyKey]" target="calls">
+						<os:default-value><![CDATA[#[0]]]></os:default-value>
+					</os:retrieve>
+					<os:store doc:name="Claim number" doc:id="0b55873f-edaf-4914-b2ac-9e48972c85ff"
+						objectStore="Mock_Target_Call_Claims_Store"
+						key="#[vars.idempotencyKey ++ '#' ++ ((vars.calls + 1) as String)]"
+						failIfPresent="true">
+						<os:value><![CDATA[#[now() as String]]]></os:value>
+					</os:store>
+				</until-successful>
+				<set-variable doc:name="Count this call" doc:id="c762f266-d577-465c-b51d-cc729be47dea"
+					variableName="calls" value="#[vars.calls + 1]" />
+				<os:store doc:name="Store call count" doc:id="e8a1b41c-7da8-4770-9333-44df967c43bd"
+					objectStore="Mock_Target_Calls_Store"
+					key="#[vars.idempotencyKey]">
+					<os:value><![CDATA[#[vars.calls]]]></os:value>
+				</os:store>
+				<!-- A key that already has an effect always gets 200, whatever the failure settings are -->
+				<os:contains doc:name="Effect exists?" doc:id="62e43741-ea6a-47df-8659-f03db8a2cedf"
+					objectStore="Mock_Target_Effects_Store"
+					key="#[vars.idempotencyKey]" target="effectExists" />
+				<set-variable doc:name="Decide status" doc:id="7023d596-ee2c-4f39-810b-a6dd80c06ebd"
+					variableName="httpStatus"
+					value="#[%dw 2.0
+output application/java
+var failuresPerKey = p('mock-target.failures-per-key') as Number
+var failing = (not vars.effectExists)
+    and (payload.address.country == p('processing.error-country'))
+    and (failuresPerKey &lt; 0 or vars.calls &lt;= failuresPerKey)
+---
+if (failing) p('mock-target.error-status') as Number else 200]" />
+				<choice doc:name="Success?" doc:id="b7143424-b560-4e04-8fa6-cc398a661cc9">
+					<when expression="#[vars.httpStatus == 200]">
+						<try doc:name="Apply effect once" doc:id="c9eecda4-698c-43b0-bde9-4183aa984e9e">
+							<!-- failIfPresent makes the second call with the same key a no-op -->
+							<os:store doc:name="Record effect" doc:id="6363f28e-1f79-40fb-9a60-98b505f2c9c1"
+								objectStore="Mock_Target_Effects_Store"
+								key="#[vars.idempotencyKey]" failIfPresent="true">
+								<os:value><![CDATA[#[now() as String]]]></os:value>
+							</os:store>
+							<logger level="INFO" doc:name="Effect applied" doc:id="d9fb0270-30ec-46a0-9a98-cc4a640b8b25"
+								message="MOCK TARGET: effect applied for key #[vars.idempotencyKey] (call #[vars.calls])" />
+							<set-payload doc:name="Created" doc:id="f383f5b7-96ab-4fb2-8f87-b762d928d5aa"
+								value='#[output application/json --- { idempotencyKey: vars.idempotencyKey, effect: "CREATED" }]' />
+							<error-handler>
+								<on-error-continue enableNotifications="false"
+									logException="false" doc:name="Duplicate key" doc:id="e44fad52-0ed9-4d4f-8793-5ae5afb80725"
+									type="OS:KEY_ALREADY_EXISTS">
+									<logger level="INFO" doc:name="Duplicate ignored" doc:id="7cc9db92-a855-4c6f-a920-b5cbd40fd7ed"
+										message="MOCK TARGET: duplicate call for key #[vars.idempotencyKey] (call #[vars.calls]), no new effect" />
+									<set-payload doc:name="Duplicate" doc:id="b7e80847-c93a-411a-a30a-515c905ec38c"
+										value='#[output application/json --- { idempotencyKey: vars.idempotencyKey, effect: "DUPLICATE_IGNORED" }]' />
+								</on-error-continue>
+							</error-handler>
+						</try>
+					</when>
+					<otherwise>
+						<logger level="INFO" doc:name="Simulated failure" doc:id="6c7988e7-6901-4ad5-a581-31d815baa2c7"
+							message="MOCK TARGET: returning #[vars.httpStatus] for key #[vars.idempotencyKey] (call #[vars.calls])" />
+						<set-payload doc:name="Failure" doc:id="b3cef5db-dad5-4b08-8921-e65d7438e9c7"
+							value='#[output application/json --- { idempotencyKey: vars.idempotencyKey, error: "Simulated failure", status: vars.httpStatus }]' />
+					</otherwise>
+				</choice>
+			</otherwise>
+		</choice>
+	</flow>
+
+	<flow name="mock-target-effects-flow" doc:id="b7ed4dd3-03bd-4733-9bc5-0e39de31fc33">
+		<http:listener doc:name="GET /effects" doc:id="aaea6076-7186-4e02-ba91-925b8986c159"
+			config-ref="Mock_Target_Listener" path="/effects"
+			allowedMethods="GET" />
+		<os:retrieve-all doc:name="All calls" doc:id="f4337dc4-6286-4860-ae4c-6773277792b7"
+			objectStore="Mock_Target_Calls_Store" target="calls" />
+		<os:retrieve-all doc:name="All effects" doc:id="bd05ccbc-e359-4b3f-9d2d-fa2912681b43"
+			objectStore="Mock_Target_Effects_Store" target="effects" />
+		<ee:transform doc:name="Effects report" doc:id="2c9e2ca6-87ce-4310-9dc3-e102c52be406">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var selectedKeys =
+    if (attributes.queryParams.key != null) [attributes.queryParams.key]
+    else keysOf(vars.calls) map ($ as String)
+---
+{
+    // The success condition of the duplicate test: totalEffects == number of original events
+    totalEffects: sizeOf(vars.effects),
+    keys: selectedKeys map (key) -> {
+        idempotencyKey: key,
+        calls: vars.calls[key] default 0,
+        effects: if (vars.effects[key] != null) 1 else 0
+    }
+}]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</flow>
+
+	<flow name="mock-target-reset-flow" doc:id="4460ba67-1dc0-4946-b916-00de4b4f0de3">
+		<http:listener doc:name="DELETE /effects" doc:id="8363e8a8-4756-4cf3-812a-6cf142f700e1"
+			config-ref="Mock_Target_Listener" path="/effects"
+			allowedMethods="DELETE" />
+		<!-- Offsets restart at 0 when the broker is recreated, so coordinate-based event IDs
+			can repeat between test runs. Clear every store before a run. -->
+		<os:clear doc:name="Clear effects" doc:id="e623fc1d-eed0-4898-9214-ba041ac1f7f5"
+			objectStore="Mock_Target_Effects_Store" />
+		<os:clear doc:name="Clear call numbers" doc:id="f419e78b-bf97-4c4a-b198-de7de95b008b"
+			objectStore="Mock_Target_Call_Claims_Store" />
+		<os:clear doc:name="Clear calls" doc:id="b11a530e-8dc9-4aab-a319-0338673113c9"
+			objectStore="Mock_Target_Calls_Store" />
+		<os:clear doc:name="Clear test switch" doc:id="35d1bb20-b409-466a-ad39-9c21513124e4"
+			objectStore="Test_Fail_After_Publish_Store" />
+		<set-payload doc:name="Cleared" doc:id="0dc128a8-6fde-49a6-8bc1-e8e8be62192f"
+			value='#[output application/json --- { cleared: true }]' />
+	</flow>
+</mule>
