@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+	xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+	<!-- X-Event-Id rule: an upstream header wins, otherwise the original coordinates.
+		Records from retry-topic keep the identity headers they carry. -->
+	<munit:config name="event-identity-test-suite.xml" />
+
+	<munit:test name="event-id-from-coordinates-when-no-upstream-header">
+		<munit:behavior>
+			<munit:set-event>
+				<munit:payload value="#[{}]" />
+				<munit:attributes value="#[{topic: 'main-topic', partition: 2, offset: 42, headers: {}}]" />
+			</munit:set-event>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="capture-record-context" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that expression="#[vars.eventIdentity]"
+				is="#[MunitTools::equalTo({'X-Event-Id': 'main-topic-2-42', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '2', 'X-Original-Offset': '42'})]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="upstream-event-id-wins">
+		<munit:behavior>
+			<munit:set-event>
+				<munit:payload value="#[{}]" />
+				<munit:attributes value="#[{topic: 'main-topic', partition: 0, offset: 7, headers: {'X-Event-Id': 'order-123' as Binary}}]" />
+			</munit:set-event>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="capture-record-context" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that expression="#[vars.eventIdentity]"
+				is="#[MunitTools::equalTo({'X-Event-Id': 'order-123', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '0', 'X-Original-Offset': '7'})]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="blank-upstream-event-id-falls-back-to-coordinates">
+		<munit:behavior>
+			<munit:set-event>
+				<munit:payload value="#[{}]" />
+				<munit:attributes value="#[{topic: 'main-topic', partition: 0, offset: 8, headers: {'X-Event-Id': '  '}}]" />
+			</munit:set-event>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="capture-record-context" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that expression="#[vars.eventIdentity.'X-Event-Id']"
+				is="#[MunitTools::equalTo('main-topic-0-8')]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="retry-record-keeps-identity-headers">
+		<munit:behavior>
+			<munit:set-event>
+				<munit:payload value="#[{}]" />
+				<munit:attributes value="#[{topic: 'retry-topic', partition: 0, offset: 3, headers: {'X-Event-Id': 'main-topic-2-42', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '2', 'X-Original-Offset': '42', 'X-Retry-Count': '1'}}]" />
+			</munit:set-event>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref name="capture-record-context" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that expression="#[vars.eventIdentity]"
+				is="#[MunitTools::equalTo({'X-Event-Id': 'main-topic-2-42', 'X-Original-Topic': 'main-topic', 'X-Original-Partition': '2', 'X-Original-Offset': '42'})]" />
+		</munit:validation>
+	</munit:test>
+</mule>
