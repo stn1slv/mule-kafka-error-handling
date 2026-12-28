@@ -1,10 +1,12 @@
 # Kafka Error Handling for Mulesoft
 
-A comprehensive proof-of-concept demonstrating sophisticated error handling patterns for Kafka message processing in MuleSoft, featuring retry mechanisms, dead letter queues, and configurable error classification.
+A proof of concept for error handling in MuleSoft applications that read from Kafka: a retry topic, a dead letter queue (DLQ) and configurable error classification.
 
 ## Overview
 
-This project showcases an enterprise-grade approach to handling errors in Kafka message processing workflows. It implements a multi-layered error handling strategy that distinguishes between retryable and non-retryable errors, provides automatic retry mechanisms with configurable limits, and ensures no message loss through proper dead letter queue (DLQ) handling.
+When a message cannot be processed, the application checks the error type. Retryable errors go to `retry-topic` and are tried again up to a configurable limit. All other errors, and messages that reach the limit, go to `dlq-topic`.
+
+Delivery is at-least-once, and a retried message can be processed after newer messages with the same key. Read [Delivery guarantees and duplicates](#delivery-guarantees-and-duplicates) and [Message order](#message-order) before you reuse the pattern.
 
 ## Architecture
 
@@ -50,6 +52,8 @@ The system categorizes errors into two types based on configuration in [`applica
   - `HTTP:NOT_FOUND`, `TRANSFORMATION`, `VALIDATION`
   - `EXPRESSION`, `SECURITY`
 
+Other HTTP errors that are often temporary, such as `HTTP:INTERNAL_SERVER_ERROR` (500), `HTTP:BAD_GATEWAY` (502), `HTTP:GATEWAY_TIMEOUT` (504) and `HTTP:TOO_MANY_REQUESTS` (429), are not in the default list, so they go straight to the DLQ. Add them to `retry.retryable-errors` if your target recovers from them.
+
 ### 2. Multi-Level Retry Strategy
 
 1. **Immediate Classification**: Errors are classified upon first occurrence
@@ -86,9 +90,13 @@ kafka:
     main:
       group-id: "consumer-group-1"
       topic: "main-topic"
+      isolation-level: "READ_COMMITTED"
+      auto-offset-reset: "EARLIEST" # start of the topic when the group has no valid offset
     retry:
-      group-id: "consumer-group-2"  
+      group-id: "consumer-group-2"
       topic: "retry-topic"
+      isolation-level: "READ_COMMITTED"
+      auto-offset-reset: "EARLIEST"
       poll-timeout: "10"
       recordLimit: "1"
   producer:
@@ -103,7 +111,7 @@ retry:
   max-attempts: "3"
   scheduler:
     frequency: "1" # minutes
-  retryable-errors: "HTTP:TIMEOUT,HTTP:CONNECTIVITY,HTTP:SERVICE_UNAVAILABLE"
+  retryable-errors: "HTTP:TIMEOUT,HTTP:CONNECTIVITY,HTTP:SERVICE_UNAVAILABLE,KAFKA:TIMEOUT,KAFKA:CONNECTIVITY,REDELIVERY_EXHAUSTED"
 ```
 
 ### Processing Target and Mock Settings
@@ -312,14 +320,37 @@ These answers were measured on 2026-11-29 against a local broker started with `d
 2. **`retry-topic-processing-flow` (`kafka:consume`, `ackMode: AUTO`)**: Records are not committed at the end of the scheduler run. In a run that processed two records and then failed on the skip rule, both records were committed (`CURRENT-OFFSET` 2) although the run ended with an error. The connector code commits each record when its `foreach` iteration finishes. The duplicate window is the time between the publish in an iteration and the end of that iteration.
 3. **Skip path (`MESSAGE-SHOULD-BE-SKIPPED`)**: The skipped record is not committed. The connector seeks back to it, and it was read again in the next run. In the measured run, each event got exactly one call per attempt (1 main call and 3 retries), so nothing was lost or processed twice. The run still ends with an error in the log, which is expected.
 
-One more limit: the consumers use the connector default `autoOffsetReset: LATEST`. A consumer group without a committed offset starts at the end of the topic, so records written before the group first joins are not read. This matters only on the first start of a new group, for example when `retry-topic` already holds records but `consumer-group-2` has never committed an offset.
-
 To check the offsets yourself, send a few messages and run these commands during and after a scheduler run:
 
 ```bash
 docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group consumer-group-1
 docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group consumer-group-2
 ```
+
+### Where a consumer group starts
+
+Both consumers set `autoOffsetReset` to `EARLIEST` (`kafka.consumer.*.auto-offset-reset`). The setting applies only when the group has no valid committed offset for a partition:
+
+- the group reads the topic for the first time
+- a partition was added to the topic
+- the committed offset expired on the broker (`offsets.retention.minutes`, 7 days by default) or points to deleted records
+
+With the connector default, `LATEST`, the group then starts at the end of the partition, and the records already there are skipped without an error. For `retry-topic` this means that failed messages are never retried.
+
+`EARLIEST` has a cost: the group can read the whole topic again, for example after its offsets expired. The target must therefore remember each `Idempotency-Key` for at least as long as Kafka keeps the records. If you connect a new group to a topic with a long history and do not want to process that history, set the group's offsets with `kafka-consumer-groups.sh --reset-offsets` before the first start.
+
+### What can still be lost
+
+Kafka deletes records when the topic's retention time or size is reached, whether or not they were read. If the application is stopped for longer than that, the unread records are gone. Set the retention of `main-topic`, `retry-topic` and `dlq-topic` to more than the longest outage you expect, and alert on consumer lag.
+
+### Message order
+
+The pattern does not keep the order of messages with the same key. While a failed message waits in `retry-topic`, `main-flow` continues with the next ones. Example: `order-1 created` fails and goes to `retry-topic`, `order-1 cancelled` is processed at once, and `order-1 created` is processed a minute later. A replay from the DLQ has the same effect.
+
+If the order matters, choose one of these:
+
+- Put a version or an event time in each message, and let the target ignore a message that is older than its current state.
+- Do not use a retry topic. Let the error leave the flow, so that the offset is not committed and the partition waits until the message succeeds. All later messages in this partition wait too.
 
 ### Duplicate reproduction (staging test)
 
@@ -397,7 +428,7 @@ Replay means publishing a record from `dlq-topic` back to `main-topic` after the
 ## Best Practices Implemented
 
 1. **Duplicate-safe target calls**: Every attempt sends the same `X-Event-Id` as the `Idempotency-Key`, so a duplicate record does not cause a second effect in an idempotent target. Kafka delivery itself stays at-least-once.
-2. **Message Preservation**: No message loss through comprehensive error handling
+2. **Message Preservation**: An offset is committed only after the record was processed or published to `retry-topic` or `dlq-topic`. If that publish fails, the record is read again
 3. **Configurable Behavior**: All retry and error classification rules are externalized
 4. **Resource Management**: Batch processing prevents resource exhaustion
 5. **Observability**: Comprehensive logging and metric collection
@@ -431,4 +462,4 @@ When modifying the error handling logic:
 
 ## License
 
-This is a proof-of-concept project for educational and demonstration purposes.
+This project is licensed under the [MIT License](LICENSE). It is a proof of concept for learning and demonstration.
