@@ -23,7 +23,8 @@ http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/cu
 		doc:id="2f6b6f6f-13b1-43bf-b320-0cb3633f99d1">
 		<kafka:consumer-plaintext-connection
 			groupId="${kafka.consumer.main.group-id}"
-			isolationLevel="${kafka.consumer.main.isolation-level}">
+			isolationLevel="${kafka.consumer.main.isolation-level}"
+			autoOffsetReset="${kafka.consumer.main.auto-offset-reset}">
 			<kafka:bootstrap-servers>
 				<kafka:bootstrap-server
 					value="${kafka.bootstrap-servers}" />
@@ -42,6 +43,7 @@ http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/cu
 		<kafka:consumer-plaintext-connection
 			groupId="${kafka.consumer.retry.group-id}"
 			isolationLevel="${kafka.consumer.retry.isolation-level}"
+			autoOffsetReset="${kafka.consumer.retry.auto-offset-reset}"
 			recordLimit="${kafka.consumer.retry.recordLimit}">
 			<kafka:bootstrap-servers>
 				<kafka:bootstrap-server

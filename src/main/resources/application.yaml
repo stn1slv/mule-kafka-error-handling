@@ -4,14 +4,19 @@ kafka:
   
   # Consumer Configuration
   consumer:
+    # auto-offset-reset: where a group starts when it has no valid committed offset (new group,
+    # new partition, expired offset). LATEST, the connector default, silently skips the records
+    # that are already there.
     main:
       group-id: "consumer-group-1"
       topic: "main-topic"
       isolation-level: "READ_COMMITTED"
+      auto-offset-reset: "EARLIEST"
     retry:
       group-id: "consumer-group-2"
       topic: "retry-topic"
       isolation-level: "READ_COMMITTED"
+      auto-offset-reset: "EARLIEST"
       poll-timeout: "10" # in seconds
       recordLimit: "1"
   
